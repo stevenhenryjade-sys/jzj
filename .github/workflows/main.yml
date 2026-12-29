@@ -14,7 +14,7 @@ on:
         default: 'acesmith'
         type: string
       apps_to_install:
-        description: 'Apps to install via winget (comma-separated IDs, e.g. "Google.Chrome,VideoLAN.VLC,7zip.7zip")'
+        description: 'Apps to install via Chocolatey (comma-separated IDs, e.g. "googlechrome,vlc,7zip")'
         required: false
         default: ''
         type: string
@@ -32,10 +32,10 @@ defaults:
 
 jobs:
   # ==================================================================
-  # Windows RDP — runs on GitHub-hosted windows-2022 (Windows Server 2022)
+  # Windows RDP — targets windows-2019 (Windows Server 2019)
   # ==================================================================
   secure-rdp:
-    runs-on: windows-2022
+    runs-on: windows-2019
     timeout-minutes: 360 # 6 hours max on GitHub-hosted runners
     steps:
       # ---------------------------------------------------------------
@@ -378,27 +378,12 @@ jobs:
           bcdedit /set nointegritychecks off
           bcdedit /set testsigning off
 
-      - name: Ensure winget is available (Windows Server 2022)
-        continue-on-error: true
-        run: |
-          if (Get-Command winget -ErrorAction SilentlyContinue) {
-            Write-Host "✅ winget is already available."
-            exit 0
-          }
-          Write-Host "winget not preinstalled on Windows Server 2022 — attempting to install via Microsoft.WinGet.Client..."
-          Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force | Out-Null
-          Install-Module -Name Microsoft.WinGet.Client -Force -Repository PSGallery | Out-Null
-          Repair-WinGetPackageManager -Force -Latest
-
       - name: Install Core Gaming Runtimes & Virtual Controller Driver
         run: |
-          if (Get-Command winget -ErrorAction SilentlyContinue) {
-            winget install --id Microsoft.VCRedist.2015+.x64 --silent --accept-package-agreements --accept-source-agreements
-            winget install --id Microsoft.VCRedist.2015+.x86 --silent --accept-package-agreements --accept-source-agreements
-            winget install --id Microsoft.DirectX --silent --accept-package-agreements --accept-source-agreements
-          } else {
-            Write-Host "⚠️  winget unavailable — falling back to Chocolatey for VCRedist & DirectX."
+          if (Get-Command choco -ErrorAction SilentlyContinue) {
             choco install vcredist140 directx -y --no-progress
+          } else {
+            Write-Host "⚠️  Chocolatey not found — skipping VCRedist & DirectX install."
           }
 
           $vigemUrl = "https://github.com/nefarius/ViGEmBus/releases/download/v1.22.0/ViGEmBus_1.22.0_x64_x86_arm64.exe"
@@ -416,7 +401,7 @@ jobs:
       # ---------------------------------------------------------------
       # 4b. Install apps requested via workflow_dispatch input
       # ---------------------------------------------------------------
-      - name: Install Requested Apps (winget)
+      - name: Install Requested Apps (Chocolatey)
         env:
           APPS: ${{ inputs.apps_to_install }}
         run: |
@@ -429,18 +414,16 @@ jobs:
             Write-Host "No valid app IDs found after parsing."
             exit 0
           }
-          if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-            Write-Host "⚠️  winget is not available on this Windows Server 2022 runner — skipping apps_to_install."
+          if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
+            Write-Host "⚠️  Chocolatey is not available — skipping apps_to_install."
             exit 0
           }
           Write-Host "Will install $($apps.Count) app(s): $($apps -join ', ')"
           foreach ($app in $apps) {
             Write-Host "── Installing $app ──"
-            winget install --id $app --exact --silent `
-              --accept-package-agreements --accept-source-agreements `
-              --disable-interactivity 2>&1 | Out-Host
+            choco install $app -y --no-progress --limit-output 2>&1 | Out-Host
             if ($LASTEXITCODE -ne 0) {
-              Write-Host "⚠️  winget failed for $app (exit $LASTEXITCODE) — continuing."
+              Write-Host "⚠️  choco failed for $app (exit $LASTEXITCODE) — continuing."
             } else {
               Write-Host "✅ $app installed."
             }
@@ -533,7 +516,8 @@ jobs:
           $tsIP    = $null
           $retries = 0
           while (-not $tsIP -and $retries -lt 12) {
-            $tsIP = (& $tsExe ip -4 2>$null).Trim()
+            $rawIp = & $tsExe ip -4 2>$null
+            $tsIP  = if ($rawIp) { ($rawIp | Out-String).Trim() } else { $null }
             if (-not $tsIP) { Start-Sleep -Seconds 5; $retries++ }
           }
           if (-not $tsIP) {
