@@ -1,10 +1,10 @@
-name: ace acesmith
+name: ace acesmith (Win2022 Optimized)
 
 on:
   workflow_dispatch:
     inputs:
       session_minutes:
-        description: 'Session duration after setup (15-300 minutes)'
+        description: 'Session duration after setup (15-330 minutes)'
         required: false
         default: '330'
         type: string
@@ -18,6 +18,16 @@ on:
         required: false
         default: ''
         type: string
+      free_disk_space:
+        description: 'Deep clean preinstalled SDKs (VS, Android, etc.) to maximize free disk space'
+        required: false
+        default: true
+        type: boolean
+      install_gaming_runtimes:
+        description: 'Install VCRedist, DirectX & ViGEmBus controller driver (disable for faster & lighter boot)'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -32,12 +42,32 @@ defaults:
 
 jobs:
   # ==================================================================
-  # Windows RDP — targets windows-2019 (Windows Server 2019)
+  # Windows RDP — Optimized Windows Server 2022
   # ==================================================================
   secure-rdp:
-    runs-on: windows-2019
+    runs-on: windows-2022
     timeout-minutes: 360 # 6 hours max on GitHub-hosted runners
     steps:
+      # ---------------------------------------------------------------
+      # 0. Show Hardware Specs (CPU, RAM, Initial Disk)
+      # ---------------------------------------------------------------
+      - name: Inspect Runner Hardware
+        run: |
+          $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+          $ramGB = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)
+          Write-Host "=== RUNNER SPECS ==="
+          Write-Host "OS:   $((Get-CimInstance Win32_OperatingSystem).Caption)"
+          Write-Host "CPU:  $($cpu.Name) ($($cpu.NumberOfLogicalProcessors) vCPU)"
+          Write-Host "RAM:  $ramGB GB"
+          Write-Host "Initial Disks:"
+          Get-PSDrive -PSProvider FileSystem | ForEach-Object {
+            $free = [math]::Round($_.Free / 1GB, 2)
+            $used = [math]::Round($_.Used / 1GB, 2)
+            $tot  = [math]::Round(($_.Free + $_.Used) / 1GB, 2)
+            Write-Host ("  {0}:  Free {1} GB / Total {2} GB (Used {3} GB)" -f $_.Name, $free, $tot, $used)
+          }
+          Write-Host "===================="
+
       # ---------------------------------------------------------------
       # 1. Unpack the TECH Decode Cloud PC desktop payload (ZIP+base64)
       # ---------------------------------------------------------------
@@ -364,24 +394,156 @@ jobs:
           }
 
       # ---------------------------------------------------------------
-      # 3. Install desktop experience (from payload)
+      # 3. Optimize Windows Server 2022 for Smooth & Lightweight RDP
+      # ---------------------------------------------------------------
+      - name: Optimize OS Performance & Disable Heavy Background Services
+        run: |
+          # 1) High Performance Power Plan
+          powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null
+
+          # 2) Disable Windows Defender Real-Time Monitoring (prevents CPU spikes)
+          try {
+            Set-MpPreference -DisableRealtimeMonitoring $true `
+                             -DisableBehaviorMonitoring $true `
+                             -DisableIOAVProtection $true `
+                             -DisableScriptScanning $true `
+                             -DisableArchiveScanning $true -ErrorAction SilentlyContinue
+          } catch {}
+
+          # 3) Stop & disable unnecessary background services (telemetry, indexing, DBs, print)
+          $servicesToDisable = @(
+            'WSearch', 'SysMain', 'DiagTrack', 'dmwappushservice',
+            'Spooler', 'wuauserv', 'WerSvc', 'MapsBroker', 'lfsvc',
+            'XblAuthManager', 'XblGameSave', 'XboxNetApiSvc',
+            'MySQL80', 'postgresql-x64-14', 'postgresql-x64-15', 'postgresql-x64-16',
+            'MongoDB', 'MSSQLSERVER', 'SQLSERVERAGENT', 'MSSQL$SQLEXPRESS'
+          )
+          foreach ($svc in $servicesToDisable) {
+            $s = Get-Service -Name $svc -ErrorAction SilentlyContinue
+            if ($s) {
+              Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
+              Set-Service  -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue
+            }
+          }
+
+          # 4) System-wide visual & responsiveness tweaks (Best Performance)
+          $advKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects'
+          New-Item -Path $advKey -Force | Out-Null
+          Set-ItemProperty -Path $advKey -Name 'VisualFXSetting' -Value 2 -Type DWord -Force
+
+          # Disable animations & transparency for default user template
+          $defDesk = 'Registry::HKEY_USERS\.DEFAULT\Control Panel\Desktop'
+          if (Test-Path $defDesk) {
+            Set-ItemProperty -Path $defDesk -Name 'DragFullWindows' -Value '0' -Force
+            Set-ItemProperty -Path $defDesk -Name 'MenuShowDelay'   -Value '0' -Force
+            Set-ItemProperty -Path $defDesk -Name 'UserPreferencesMask' -Value ([byte[]](0x90,0x12,0x03,0x80,0x10,0x00,0x00,0x00)) -Force
+          }
+          $defAnim = 'Registry::HKEY_USERS\.DEFAULT\Control Panel\Desktop\WindowMetrics'
+          New-Item -Path $defAnim -Force | Out-Null
+          Set-ItemProperty -Path $defAnim -Name 'MinAnimate' -Value '0' -Force
+
+          # Prioritize foreground applications (RDP desktop apps) over background services
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl' `
+                           -Name 'Win32PrioritySeparation' -Value 38 -Type DWord -Force
+
+          Write-Host "✅ OS performance optimizations applied."
+
+      # ---------------------------------------------------------------
+      # 3b. Reclaim Maximum Free Disk Space (Parallel Cleanup)
+      #     GitHub-hosted windows-2022 has a fixed physical disk (~255 GB C:
+      #     + temp D:). Removing preinstalled dev SDKs frees ~100-170+ GB on C:.
+      # ---------------------------------------------------------------
+      - name: Free Up Disk Space (Reclaim Preinstalled SDKs)
+        if: ${{ inputs.free_disk_space }}
+        continue-on-error: true
+        run: |
+          $targets = @(
+            'C:\Program Files\Microsoft Visual Studio',
+            'C:\Program Files (x86)\Microsoft Visual Studio',
+            'C:\Program Files (x86)\Android',
+            'C:\Android',
+            'C:\hostedtoolcache',
+            'C:\Program Files (x86)\Windows Kits',
+            'C:\Program Files\Microsoft SDKs',
+            'C:\Program Files (x86)\Microsoft SDKs',
+            'C:\ProgramData\Package Cache',
+            'C:\msys64',
+            'C:\Strawberry',
+            'C:\vcpkg',
+            'C:\ghcup',
+            'C:\Program Files\LLVM',
+            'C:\Program Files\Java',
+            'C:\Program Files\Eclipse Adoptium',
+            'C:\Program Files\Microsoft SQL Server',
+            'C:\Program Files\MySQL',
+            'C:\Program Files\PostgreSQL',
+            'C:\Program Files\MongoDB',
+            'C:\Program Files\dotnet\packs',
+            'C:\Program Files\dotnet\sdk',
+            'C:\ProgramData\miniconda3',
+            'C:\Miniconda',
+            'C:\SeleniumWebDrivers',
+            'C:\rtools43',
+            'C:\rtools44',
+            'C:\rtools45',
+            'C:\Users\runneradmin\.cargo',
+            'C:\Users\runneradmin\.rustup',
+            'C:\Users\runneradmin\.dotnet',
+            'C:\ProgramData\chocolatey\cache'
+          )
+
+          $existing = $targets | Where-Object { Test-Path $_ }
+          Write-Host "Cleaning $($existing.Count) heavy preinstalled SDK/tool directories in parallel..."
+
+          $jobs = @()
+          foreach ($dir in $existing) {
+            $jobs += Start-Job -ScriptBlock {
+              param($p)
+              cmd.exe /c "rmdir /s /q `"$p`" 2>nul"
+            } -ArgumentList $dir
+          }
+
+          # Wait up to 180 seconds so setup stays fast
+          $null = Wait-Job -Job $jobs -Timeout 180
+          $jobs | Stop-Job  -ErrorAction SilentlyContinue
+          $jobs | Remove-Job -Force -ErrorAction SilentlyContinue
+
+          # Clear Windows temp files & Recycle Bin
+          Remove-Item "$env:WINDIR\Temp\*" -Recurse -Force -ErrorAction SilentlyContinue
+          Clear-RecycleBin -Force -ErrorAction SilentlyContinue
+
+          Write-Host "`n=== DISK SPACE AFTER CLEANUP ==="
+          $totalFreeGB = 0
+          Get-PSDrive -PSProvider FileSystem | ForEach-Object {
+            $free = [math]::Round($_.Free / 1GB, 2)
+            $tot  = [math]::Round(($_.Free + $_.Used) / 1GB, 2)
+            $totalFreeGB += $free
+            Write-Host ("  {0}:  Free {1} GB / Total {2} GB" -f $_.Name, $free, $tot)
+          }
+          Write-Host ("  Combined Free Space: ~{0} GB" -f [math]::Round($totalFreeGB, 2))
+          Write-Host "================================"
+
+      # ---------------------------------------------------------------
+      # 4. Install desktop experience (from payload)
       # ---------------------------------------------------------------
       - name: Install desktop experience
         timeout-minutes: 8
         run: .\scripts\Install-Desktop.ps1
 
       # ---------------------------------------------------------------
-      # 4. Anti-Cheat Driver Enforcement & Gaming / Controller Drivers
+      # 5. Anti-Cheat Driver Enforcement & Gaming / Controller Drivers
       # ---------------------------------------------------------------
       - name: Verify Driver Signature Enforcement (eFootball Anti-Cheat)
+        if: ${{ inputs.install_gaming_runtimes }}
         run: |
           bcdedit /set nointegritychecks off
           bcdedit /set testsigning off
 
       - name: Install Core Gaming Runtimes & Virtual Controller Driver
+        if: ${{ inputs.install_gaming_runtimes }}
         run: |
           if (Get-Command choco -ErrorAction SilentlyContinue) {
-            choco install vcredist140 directx -y --no-progress
+            choco install vcredist140 directx -y --no-progress --limit-output
           } else {
             Write-Host "⚠️  Chocolatey not found — skipping VCRedist & DirectX install."
           }
@@ -399,7 +561,7 @@ jobs:
           Remove-Item $vigemPath -Force -ErrorAction SilentlyContinue
 
       # ---------------------------------------------------------------
-      # 4b. Install apps requested via workflow_dispatch input
+      # 5b. Install apps requested via workflow_dispatch input (Chocolatey)
       # ---------------------------------------------------------------
       - name: Install Requested Apps (Chocolatey)
         env:
@@ -430,9 +592,9 @@ jobs:
           }
 
       # ---------------------------------------------------------------
-      # 5. Configure RDP + RemoteFX USB Redirection (Xbox Controller)
+      # 6. Configure High-FPS RDP (TCP+UDP, H.264/AVC, 60FPS) & USB Redir
       # ---------------------------------------------------------------
-      - name: Configure Core RDP & Xbox Controller USB Redirection
+      - name: Configure High-FPS RDP & Xbox Controller USB Redirection
         run: |
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
                            -Name "fDenyTSConnections" -Value 0 -Force
@@ -441,21 +603,35 @@ jobs:
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
                            -Name "SecurityLayer" -Value 0 -Force
 
+          # Unlock 60 FPS frame rate in RDP (default is 30 FPS / 33ms)
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations' `
+                           -Name "DWMFRAMEINTERVAL" -Value 15 -Type DWord -Force
+
           $tsPolicyPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
           New-Item -Path $tsPolicyPath -Force | Out-Null
-          Set-ItemProperty -Path $tsPolicyPath -Name "fDenyTSConnections" -Value 0 -Type DWord
-          Set-ItemProperty -Path $tsPolicyPath -Name "fDisablePNPRedir" -Value 0 -Type DWord
+          Set-ItemProperty -Path $tsPolicyPath -Name "fDenyTSConnections"         -Value 0 -Type DWord
+          Set-ItemProperty -Path $tsPolicyPath -Name "fDisablePNPRedir"           -Value 0 -Type DWord
           Set-ItemProperty -Path $tsPolicyPath -Name "fEnableVirtualizedGraphics" -Value 1 -Type DWord
+          # Smoothness & bandwidth optimizations: H.264/AVC + TCP/UDP transport + disable desktop wallpaper over RDP
+          Set-ItemProperty -Path $tsPolicyPath -Name "AVC444ModePreferred"        -Value 1 -Type DWord
+          Set-ItemProperty -Path $tsPolicyPath -Name "AVCHardwareEncodePreferred" -Value 1 -Type DWord
+          Set-ItemProperty -Path $tsPolicyPath -Name "bEnumerateHWBeforeSW"       -Value 1 -Type DWord
+          Set-ItemProperty -Path $tsPolicyPath -Name "SelectTransport"            -Value 0 -Type DWord
+          Set-ItemProperty -Path $tsPolicyPath -Name "fNoWallpaper"               -Value 1 -Type DWord
 
           $clientPolicyPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services\Client"
           New-Item -Path $clientPolicyPath -Force | Out-Null
           Set-ItemProperty -Path $clientPolicyPath -Name "fUsbRedirectionEnableMode" -Value 2 -Type DWord
 
-          gpupdate /force
+          gpupdate /force | Out-Null
 
-          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
+          # Open both TCP and UDP 3389 for smooth RDP over Tailscale
+          netsh advfirewall firewall delete rule name="RDP-Tailscale"     2>$null
+          netsh advfirewall firewall delete rule name="RDP-Tailscale-UDP" 2>$null
           netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
+            dir=in action=allow protocol=TCP localport=3389 | Out-Null
+          netsh advfirewall firewall add rule name="RDP-Tailscale-UDP" `
+            dir=in action=allow protocol=UDP localport=3389 | Out-Null
 
           Restart-Service -Name TermService -Force
 
@@ -492,7 +668,7 @@ jobs:
           "RDP_CREDS=User: $username | Password: $password" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       # ---------------------------------------------------------------
-      # 6. Tailscale
+      # 7. Tailscale
       # ---------------------------------------------------------------
       - name: Install Tailscale
         run: |
@@ -521,13 +697,13 @@ jobs:
             if (-not $tsIP) { Start-Sleep -Seconds 5; $retries++ }
           }
           if (-not $tsIP) {
-            Write-Error "Tailscale IP not assigned. Exiting."
+            Write-Error "Tailscale IP not assigned. Check that TAILSCALE_AUTH_KEY is a valid, non-expired Reusable Auth Key (tskey-auth-...)."
             exit 1
           }
           "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       # ---------------------------------------------------------------
-      # 7. Verify RDP
+      # 8. Verify RDP
       # ---------------------------------------------------------------
       - name: Verify RDP Accessibility
         run: |
@@ -540,7 +716,7 @@ jobs:
           Write-Host "TCP connectivity successful!"
 
       # ---------------------------------------------------------------
-      # 8. Maintain connection + Downloads.bat watcher
+      # 9. Maintain connection
       # ---------------------------------------------------------------
       - name: Maintain Connection
         env:
@@ -553,55 +729,15 @@ jobs:
           Write-Host "==================`n"
 
           $username     = if ([string]::IsNullOrWhiteSpace($env:CUSTOM_USER)) { "RDP" } else { $env:CUSTOM_USER.Trim() }
-          $rdpProfile   = "C:\Users\$username"
-          $startupPath  = "$rdpProfile\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
-          $downloadUrl  = ""
-          $downloadPath = "$startupPath\Downloads.bat"
-          $watcherDone  = $true   # third-party Downloads.bat disabled
-
           $end = (Get-Date).AddMinutes([int]$env:MINUTES)
           while ((Get-Date) -lt $end) {
             $remaining = [math]::Ceiling(($end - (Get-Date)).TotalMinutes)
             Write-Host "[$(Get-Date)] RDP Active — $remaining min remaining. Cancel the workflow in GitHub to terminate."
-
-            if (-not $watcherDone) {
-              if (Test-Path $rdpProfile) {
-                try {
-                  if (-not (Test-Path $startupPath)) {
-                    New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
-                  }
-                  Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadPath -UseBasicParsing
-                  $fileSize  = (Get-Item $downloadPath).Length
-                  $firstLine = (Get-Content $downloadPath -TotalCount 1 -ErrorAction SilentlyContinue)
-                  if ($fileSize -lt 50 -or ($firstLine -match '<!DOCTYPE|<html')) {
-                    throw "Downloads.bat download looks invalid (size=$fileSize, first line='$firstLine')"
-                  }
-                  Write-Host "✅ Downloads.bat copied to $downloadPath ($fileSize bytes)"
-
-                  $taskName  = "TechDecodeDownloads"
-                  $action    = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/k `"$downloadPath`""
-                  $principal = New-ScheduledTaskPrincipal -UserId $username -LogonType Interactive -RunLevel Highest
-                  $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 1)
-                  Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
-                  Start-ScheduledTask -TaskName $taskName
-                  Write-Host "✅ Downloads.bat launched via scheduled task '$taskName'"
-                  $watcherDone = $true
-                }
-                catch {
-                  Write-Host "❌ Error copying/executing Downloads.bat: $($_.Exception.Message)"
-                  $watcherDone = $true
-                }
-              }
-              else {
-                Write-Host "[$(Get-Date)] Waiting for RDP profile '$rdpProfile' to be created..."
-              }
-            }
-
             Start-Sleep -Seconds ([math]::Min(60, [math]::Max(1, ($end - (Get-Date)).TotalSeconds)))
           }
 
       # ---------------------------------------------------------------
-      # 9. Always clean up
+      # 10. Always clean up
       # ---------------------------------------------------------------
       - name: Clean Up Tailscale Session
         if: always()
